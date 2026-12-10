@@ -10,6 +10,10 @@ type AddError =
     | InvalidEmail
     | DuplicatePhone
 
+type UpdateError =
+    | ContactNotFound
+    | UpdateValidationError of AddError
+
 let normalizePhone (phone: string) =
     phone |> Seq.filter (fun c -> c <> ' ' && c <> '-') |> Seq.toArray |> String
 
@@ -33,22 +37,42 @@ let private nextId (book: ContactBook) =
     if Map.isEmpty book then 1
     else (book |> Map.keys |> Seq.max) + 1
 
-let private validate (book: ContactBook) (name: string) (phone: string) (email: string) =
+let private validate (excludeId: int option) (book: ContactBook) (name: string) (phone: string) (email: string) =
     let name, phone, email = name.Trim(), phone.Trim(), email.Trim()
+
+    let isDuplicatePhone p =
+        book
+        |> Map.exists (fun id c ->
+            Some id <> excludeId && normalizePhone c.Phone = normalizePhone p)
 
     match name, phone, email with
     | n, _, _ when String.IsNullOrWhiteSpace n -> Error EmptyName
     | _, p, _ when not (isValidPhone p) -> Error InvalidPhone
     | _, _, e when not (isValidEmail e) -> Error InvalidEmail
-    | _, p, _ when book |> Map.exists (fun _ c -> normalizePhone c.Phone = normalizePhone p) ->
-        Error DuplicatePhone
+    | _, p, _ when isDuplicatePhone p -> Error DuplicatePhone
     | n, p, e -> Ok(n, p, e)
 
 let addContact (book: ContactBook) name phone email : Result<ContactBook * Contact, AddError> =
-    validate book name phone email
+    validate None book name phone email
     |> Result.map (fun (n, p, e) ->
         let contact = { Id = nextId book; Name = n; Phone = p; Email = e }
         Map.add contact.Id contact book, contact)
+
+let updateContact
+    (book: ContactBook)
+    (id: int)
+    (name: string)
+    (phone: string)
+    (email: string)
+    : Result<ContactBook * Contact, UpdateError> =
+    if not (Map.containsKey id book) then
+        Error ContactNotFound
+    else
+        validate (Some id) book name phone email
+        |> Result.mapError UpdateValidationError
+        |> Result.map (fun (n, p, e) ->
+            let updated = { Id = id; Name = n; Phone = p; Email = e }
+            Map.add id updated book, updated)
 
 let allContacts (book: ContactBook) =
     book |> Map.toList |> List.map snd
