@@ -1,107 +1,151 @@
-module ContactService
+namespace ContactManager
 
 open System
-open Domain
+open System.Net.Mail
+open System.Text.RegularExpressions
 
+module ContactService =
+    type ValidationError =
+        | EmptyName
+        | InvalidName
+        | InvalidPhone
+        | InvalidEmail
+        | DuplicatePhone
+        | NotFound
 
-type AddError =
-    | EmptyName
-    | InvalidPhone
-    | InvalidEmail
-    | DuplicatePhone
+    let normalizeName (name: string) =
+        if isNull name then ""
+        else Regex.Replace(name.Trim(), @"\s+", " ")
 
-type UpdateError =
-    | ContactNotFound
-    | UpdateValidationError of AddError
+    let normalizePhone (phone: string) =
+        if isNull phone then ""
+        else phone.Trim().Replace(" ", "").Replace("-", "").Replace("(", "").Replace(")", "")
 
-let normalizePhone (phone: string) =
-    phone |> Seq.filter (fun c -> c <> ' ' && c <> '-') |> Seq.toArray |> String
+    let canonicalPhone (phone: string) =
+        let p = normalizePhone phone
+        if p.StartsWith("+20", StringComparison.Ordinal) && p.Length = 13 then
+            "0" + p.Substring(3)
+        else p
 
-let private isValidPhone (phone: string) =
-    let p = normalizePhone phone
-    let digits = if p.StartsWith "+" then p.Substring 1 else p
-    digits.Length >= 7
-    && digits.Length <= 15
-    && digits |> Seq.forall Char.IsDigit
+    let validName (name: string) =
+        let n = normalizeName name
+        n.Length >= 2 &&
+        n.Length <= 80 &&
+        Regex.IsMatch(n, @"^[\p{L}\p{M}][\p{L}\p{M}\s\.\-']*$")
 
-let private isValidEmail (email: string) =
-    match email.Split '@' with
-    | [| local; domain |] ->
-        local.Length > 0
-        && domain.Contains "."
-        && not (domain.StartsWith ".")
-        && not (domain.EndsWith ".")
-    | _ -> false
+    let validPhone (phone: string) =
+        let p = normalizePhone phone
+        Regex.IsMatch(p, @"^(01[0125][0-9]{8}|\+20(10|11|12|15)[0-9]{8})$")
 
-let private nextId (book: ContactBook) =
-    if Map.isEmpty book then 1
-    else (book |> Map.keys |> Seq.max) + 1
+    let validEmail (email: string) =
+        if String.IsNullOrWhiteSpace email then true
+        else
+            let trimmed = email.Trim()
+            if trimmed.Length > 254 || trimmed.Contains("..") then false
+            else
+                try
+                    let addr = MailAddress(trimmed)
+                    addr.Address = trimmed &&
+                    Regex.IsMatch(trimmed, @"^[^@\s]+@[^@\s.]+\.[^@\s.]{2,}$")
+                with _ -> false
 
-let private validate (excludeId: int option) (book: ContactBook) (name: string) (phone: string) (email: string) =
-    let name, phone, email = name.Trim(), phone.Trim(), email.Trim()
+    let validate (book: Map<int, Contact>) (id: int option) name phone email =
+        let cleanName = normalizeName name
+        if String.IsNullOrWhiteSpace cleanName then Error EmptyName
+        elif not (validName cleanName) then Error InvalidName
+        elif not (validPhone phone) then Error InvalidPhone
+        elif not (validEmail email) then Error InvalidEmail
+        elif book |> Map.exists (fun key c -> Some key <> id && canonicalPhone c.Phone = canonicalPhone phone) then Error DuplicatePhone
+        else Ok ()
 
-    let isDuplicatePhone p =
-        book
-        |> Map.exists (fun id c ->
-            Some id <> excludeId && normalizePhone c.Phone = normalizePhone p)
+    let addWithTimestamp (createdAt: DateTime) book name phone email photo =
+        match validate book None name phone email with
+        | Error e -> Error e
+        | Ok () ->
+            let id = if Map.isEmpty book then 1 else (book |> Map.toSeq |> Seq.map fst |> Seq.max) + 1
+            let cleanEmail = if isNull email then "" else email.Trim()
+            let c =
+                { Id = id
+                  Name = normalizeName name
+                  Phone = normalizePhone phone
+                  Email = cleanEmail
+                  CreatedAt = createdAt
+                  PhotoPath = photo }
+            Ok (Map.add id c book, c)
 
-    match name, phone, email with
-    | n, _, _ when String.IsNullOrWhiteSpace n -> Error EmptyName
-    | _, p, _ when not (isValidPhone p) -> Error InvalidPhone
-    | _, _, e when not (isValidEmail e) -> Error InvalidEmail
-    | _, p, _ when isDuplicatePhone p -> Error DuplicatePhone
-    | n, p, e -> Ok(n, p, e)
+    let add book name phone email photo =
+        addWithTimestamp DateTime.Now book name phone email photo
 
-let addContact (book: ContactBook) name phone email : Result<ContactBook * Contact, AddError> =
-    validate None book name phone email
-    |> Result.map (fun (n, p, e) ->
-        let contact = { Id = nextId book; Name = n; Phone = p; Email = e }
-        Map.add contact.Id contact book, contact)
+    let update book id name phone email photo =
+        match Map.tryFind id book with
+        | None -> Error NotFound
+        | Some old ->
+            match validate book (Some id) name phone email with
+            | Error e -> Error e
+            | Ok () ->
+                let cleanEmail = if isNull email then "" else email.Trim()
+                let c =
+                    { old with
+                        Name = normalizeName name
+                        Phone = normalizePhone phone
+                        Email = cleanEmail
+                        PhotoPath = photo }
+                Ok (Map.add id c book, c)
 
-let updateContact
-    (book: ContactBook)
-    (id: int)
-    (name: string)
-    (phone: string)
-    (email: string)
-    : Result<ContactBook * Contact, UpdateError> =
-    if not (Map.containsKey id book) then
-        Error ContactNotFound
-    else
-        validate (Some id) book name phone email
-        |> Result.mapError UpdateValidationError
-        |> Result.map (fun (n, p, e) ->
-            let updated = { Id = id; Name = n; Phone = p; Email = e }
-            Map.add id updated book, updated)
+    let delete book id =
+        if Map.containsKey id book then Ok (Map.remove id book)
+        else Error NotFound
 
-let allContacts (book: ContactBook) =
-    book |> Map.toList |> List.map snd
+    let all (book: Map<int, Contact>) =
+        book |> Map.toList |> List.map snd |> List.sortByDescending (fun c -> c.Id)
 
+    let search (book: Map<int, Contact>) (query: string) =
+        let q = if isNull query then "" else query.Trim().ToLowerInvariant()
+        let qPhone = canonicalPhone q
+        all book
+        |> List.filter (fun c ->
+            q = "" ||
+            c.Name.ToLowerInvariant().Contains q ||
+            c.Phone.Contains q ||
+            (qPhone <> "" && (canonicalPhone c.Phone).Contains qPhone) ||
+            c.Email.ToLowerInvariant().Contains q)
 
-type SearchBy =
-    | ByName
-    | ByPhone
+    let private toLocalDate (dt: DateTime) =
+        let local =
+            match dt.Kind with
+            | DateTimeKind.Utc -> dt.ToLocalTime()
+            | _ -> dt
+        local.Date
 
-let private containsIgnoreCase (text: string) (query: string) =
-    text.Contains(query, StringComparison.OrdinalIgnoreCase)
+    let stats (book: Map<int, Contact>) =
+        let cs = all book
+        let today = DateTime.Now.Date
+        let weekStart = today.AddDays(-6.0)
+        let withEmail = cs |> List.filter (fun c -> not (String.IsNullOrWhiteSpace c.Email) && validEmail c.Email) |> List.length
+        let withPhone = cs |> List.filter (fun c -> validPhone c.Phone) |> List.length
+        let thisWeek =
+            cs
+            |> List.filter (fun c ->
+                let d = toLocalDate c.CreatedAt
+                d >= weekStart && d <= today)
+            |> List.length
+        (cs.Length, withEmail, withPhone, thisWeek)
 
-let searchByName (query: string) (book: ContactBook) =
-    book
-    |> allContacts
-    |> List.filter (fun c -> containsIgnoreCase c.Name (query.Trim()))
+    let groupByDate (book: Map<int, Contact>) =
+        all book
+        |> List.groupBy (fun c -> toLocalDate c.CreatedAt)
+        |> List.sortBy fst
 
-let searchByPhone (query: string) (book: ContactBook) =
-    let q = normalizePhone query
-    book
-    |> allContacts
-    |> List.filter (fun c -> (normalizePhone c.Phone).Contains q)
-
-let search (by: SearchBy) (query: string) (book: ContactBook) =
-    if String.IsNullOrWhiteSpace query then
-        allContacts book
-    else
-        let searcher =
-            match by with
-            | ByName -> searchByName
-            | ByPhone -> searchByPhone
-        searcher query book
+    let topEmailDomains (book: Map<int, Contact>) (limit: int) =
+        all book
+        |> List.choose (fun c ->
+            if not (String.IsNullOrWhiteSpace c.Email) && validEmail c.Email && c.Email.Contains("@") then
+                let parts = c.Email.Split('@')
+                if parts.Length = 2 && not (String.IsNullOrWhiteSpace parts[1]) then
+                    Some(parts[1].Trim().ToLowerInvariant())
+                else None
+            else None)
+        |> List.groupBy id
+        |> List.map (fun (domain, items) -> domain, items.Length)
+        |> List.sortBy (fun (domain, cnt) -> -cnt, domain)
+        |> List.truncate (max 1 limit)
