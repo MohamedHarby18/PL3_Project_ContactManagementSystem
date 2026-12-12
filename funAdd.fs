@@ -4,10 +4,17 @@ type Contact = {
     Email: string
 }
 
-let addContact (name: string) (phoneNumber: string) (email: string) (contacts: Contact list) : Contact list =
+type ContactBook = Map<string, Contact>
+
+let emptyBook: ContactBook = Map.empty
+
+let addContact (name: string) (phoneNumber: string) (email: string) (contacts: ContactBook) : ContactBook =
     let newContact = {
         Name = name
         PhoneNumber = phoneNumber
         Email = email
     }
-    newContact :: contacts
+    Map.add email newContact contacts
+
+
+
